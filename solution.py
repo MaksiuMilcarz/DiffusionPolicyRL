@@ -16,7 +16,7 @@ from utils import (CHUNK_DIM, K, OBS_DIM, ChunkRunner, FrozenEarly, evaluate, fe
                    load_scenes, save_policy, step_mean, step_std)
 
 # Set to True to save a PDF that compares your policy with the pretrained one (see the task description).
-ENABLE_EXTENDED_ANALYSIS = False
+ENABLE_EXTENDED_ANALYSIS = True
 
 
 class Config:
@@ -53,13 +53,18 @@ class ValueFunction(nn.Module):
 
     def __init__(self):
         super().__init__()
-        # TODO(2): Define the network, for example an MLP with three hidden layers of width 256.
-        # Its input is featurize(obs), which has OBS_DIM features.
-        raise NotImplementedError
+        self.net = nn.Sequential(
+            nn.Linear(OBS_DIM, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
+            nn.Linear(256, 1),
+        )
 
     def forward(self, obs):
-        # TODO(2): Return the values of observations obs (B, OBS_DIM) with shape (B,).
-        raise NotImplementedError
+        return self.net(featurize(obs)).squeeze(-1)
 
 
 def sample_with_chain(model, obs, min_std, generator=None):
@@ -73,14 +78,19 @@ def sample_with_chain(model, obs, min_std, generator=None):
     in utils.py take k = K - 1, ..., 0. Transition j of the chain is k = K - 1 - j in utils.py.
     """
     B = obs.shape[0]
-    x = torch.randn(B, CHUNK_DIM, generator=generator)
-    # TODO(1): For j = 0, ..., K - 1:
-    # - Compute the mean with step_mean(model, x, k, obs) and the standard deviation with
-    #   step_std(k, min_std). Here, k is an integer tensor of shape (B,) (see torch.full).
-    # - Draw the next chunk from this Gaussian. Pass the generator to torch.randn.
-    # - Record the chunk, and its log-probability from gaussian_logprob.
-    # Then stack the chain and the log-probabilities along dimension 1.
-    raise NotImplementedError
+    dev = obs.device
+    x = torch.randn(B, CHUNK_DIM, generator=generator).to(dev)
+    chain = [x]
+    logps = []
+    for j in range(K):
+        k = torch.full((B,), K - 1 - j, dtype=torch.long, device=dev)
+        mean = step_mean(model, x, k, obs)
+        std = step_std(k, min_std)
+        x_next = mean + std[:, None] * torch.randn(B, CHUNK_DIM, generator=generator).to(dev)
+        logps.append(gaussian_logprob(x_next, mean, std))
+        chain.append(x_next)
+        x = x_next
+    return torch.stack(chain, dim=1), torch.stack(logps, dim=1)
 
 
 def compute_gae(rewards, values, next_values, discounts, terminated, dones, lam):
@@ -92,9 +102,17 @@ def compute_gae(rewards, values, next_values, discounts, terminated, dones, lam)
 
     Returns advantages and regression targets for the value function, both of shape (T, N).
     """
-    # TODO(2): Compute the advantages backwards in time. Think about which transitions may bootstrap
-    # from next_values, and which ones may pass on the advantage of the following chunk.
-    raise NotImplementedError
+    T, N = rewards.shape
+    advantages = np.zeros((T, N), dtype=np.float64)
+    gae = np.zeros(N, dtype=np.float64)
+    not_term = 1.0 - np.asarray(terminated, dtype=np.float64)
+    not_done = 1.0 - np.asarray(dones, dtype=np.float64)
+    for t in reversed(range(T)):
+        delta = rewards[t] + discounts[t] * not_term[t] * next_values[t] - values[t]
+        gae = delta + discounts[t] * lam * not_done[t] * gae
+        advantages[t] = gae
+    returns = advantages + values
+    return advantages, returns
 
 
 def ppo_loss(model, obs, x_in, x_out, j, old_logp, adv, clip, min_std):
@@ -104,9 +122,15 @@ def ppo_loss(model, obs, x_in, x_out, j, old_logp, adv, clip, min_std):
     their log-probabilities during the rollout and adv (B,) the advantage of the environment step.
     Returns the loss, to be minimized, and the probability ratio (B,).
     """
-    # TODO(3): Compute the log-probability of x_out given x_in under the current model,
-    # the probability ratio, and the clipped objective of PPO.
-    raise NotImplementedError
+    k = (K - 1 - j).to(dtype=torch.long, device=obs.device)
+    mean = step_mean(model, x_in, k, obs)
+    std = step_std(k, min_std)
+    logp = gaussian_logprob(x_out, mean, std)
+    ratio = torch.exp(logp - old_logp)
+    surr1 = ratio * adv
+    surr2 = torch.clamp(ratio, 1.0 - clip, 1.0 + clip) * adv
+    loss = -torch.minimum(surr1, surr2).mean()
+    return loss, ratio
 
 
 def fine_tune(model, scenes, local_scenes, cfg=Config):
