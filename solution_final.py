@@ -67,7 +67,7 @@ class Config:
     batch_size = 256
     actor_batch_size = 256
     bp_steps = 7            # Goldilocks differentiable chain k = 6..0 (exact min_std=0)
-    actor_lr = 3.0e-4
+    actor_lr = 2.8e-4
     actor_lr_end = 1.2e-5
     actor_warmup_iters = 15
     critic_lr = 1.4e-3
@@ -76,10 +76,10 @@ class Config:
     target_tau = 0.015
     eval_ema_tau = 0.005
     lcb_beta_start = 0.85
-    lcb_beta_end = 0.20
+    lcb_beta_end = 0.22
     anchor_weight_start = 0.12
     anchor_weight_end = 0.012
-    explore_std_start = 0.20
+    explore_std_start = 0.18
     explore_std_end = 0.010
     late_paired_draws_frac = 0.65  # switch actor batch to 128x2 paired noise chains late
     use_y_flip_scenes = True
