@@ -1,0 +1,5 @@
+Local score: 0.645
+Failed episodes: 0.5%
+Average steps: 44.2
+10k-ep local mean: 0.6447 +/- 0.0015
+Budget: 10m solo M4 Pro
