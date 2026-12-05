@@ -50,22 +50,22 @@ class Config:
     n_chunks = 16           # rollout chunks per outer iter (= 2048 chunks)
     n_step = 3              # 3 chunks (= 12 env steps) n-step TD return
     buffer_size = 160000    # sliding online replay capacity (includes Y-flip twins)
-    n_critics = 4
+    n_critics = 3
     critic_hidden = 256
-    critic_updates = 24     # Q gradient steps per outer iter
+    critic_updates = 16     # Q gradient steps per outer iter
     actor_updates = 8       # first-order diffusion actor steps per outer iter
-    batch_size = 512
+    batch_size = 256
     actor_batch_size = 256
     bp_steps = 5            # differentiable denoising steps (k = bp_steps-1 .. 0)
-    actor_lr = 1.5e-4
+    actor_lr = 2e-4
     actor_lr_end = 2e-5
     critic_lr = 1e-3
     critic_lr_end = 3e-4
-    critic_warmup = 8       # outer iters filling buffer & fitting Q before actor updates
-    target_tau = 0.01       # Polyak target critic & actor update rate
+    critic_warmup = 6       # outer iters filling buffer & fitting Q before actor updates
+    target_tau = 0.015      # Polyak target critic & actor update rate
     lcb_beta_target = 0.5   # conservative target Q = mean - beta * std
-    lcb_beta_actor = 0.75   # conservative actor objective
-    anchor_weight = 0.15    # Mirror-Descent diffusion score-matching trust region toward EMA actor
+    lcb_beta_actor = 0.5    # conservative actor objective
+    anchor_weight = 0.10    # Mirror-Descent diffusion score-matching trust region toward EMA actor
     explore_std_start = 0.18
     explore_std_end = 0.02
     use_y_flip_scenes = True
@@ -346,9 +346,13 @@ def fine_tune(model, scenes, local_scenes, cfg=Config):
         for _ in range(cfg.critic_updates):
             bo, ba, br, bno, bd, bte = buf.sample(cfg.batch_size, rng)
             with torch.no_grad():
-                na = sample_actions(target_actor, bno, generator=gen).reshape(cfg.batch_size, CHUNK_DIM)
-                nq = target_critic(bno, na)  # (E, B)
-                nq_lcb = nq.mean(dim=0) - cfg.lcb_beta_target * nq.std(dim=0)
+                alive_m = bte < 0.5
+                nq_lcb = torch.zeros(cfg.batch_size)
+                if alive_m.any():
+                    bno_a = bno[alive_m]
+                    na_a = sample_actions(target_actor, bno_a, generator=gen).reshape(-1, CHUNK_DIM)
+                    nq_a = target_critic(bno_a, na_a)  # (E, Ba)
+                    nq_lcb[alive_m] = nq_a.mean(dim=0) - cfg.lcb_beta_target * nq_a.std(dim=0)
                 target_y = (br + bd * (1.0 - bte) * nq_lcb).clamp(0.0, 1.0)
             q_pred = critic(bo, ba)
             loss_q = F.smooth_l1_loss(q_pred, target_y[None, :].expand_as(q_pred), beta=0.05)
