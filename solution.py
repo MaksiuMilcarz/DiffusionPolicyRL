@@ -1,25 +1,3 @@
-"""PAI Task 4 Solution: Distributional First-Order Diffusion RL (C51-NCDPO).
-
-Instead of on-policy DPPO (which suffers from min_std > 0 train/eval mismatch and slow
-0th-order exploration out of the demonstrator's v <= 1.5 speed limit), this solution
-fine-tunes the pretrained DDPM denoiser with an off-policy distributional actor-critic:
-
-1. Exact-Sampler First-Order Policy Gradient (`diff_sample_chunk`):
-   Differentiates -Q(o, a^0_theta) directly through the last `bp_steps = 7` denoising steps
-   of the exact official DDPM sampler (min_std = 0.0 -> zero train/eval noise mismatch).
-2. C51 Distributional Q-Ensemble (`C51EnsembleQ`, 3 critics, 51 atoms on [0, 1]):
-   Models the full bimodal return distribution ({0 crash} vs {~0.65 fast arrival}) with
-   exact categorical Bellman projection and cross-entropy loss, avoiding L1/Huber median bias
-   that blinds scalar critics to rare 5-20% obstacle crashes.
-3. Fast CPU Vectorization & Data Efficiency:
-   - Batched `torch.bmm` ensemble forward/backward (1.43x speedup).
-   - Super-batched `target_actor` sampling across critic updates (2.69x speedup).
-   - 4-chunk (16-step) n-step TD targets + exact arena Y-reflection symmetry (y -> 10 - y).
-4. Safe Policy Improvement:
-   - Conservative min-head Bellman target + annealed epistemic LCB (mean - beta * std).
-   - Mirror-Descent score-matching anchor toward the Polyak EMA actor (`target_actor`).
-   - Leak-free checkpoint selection evaluated strictly on `scenes_train`.
-"""
 import copy
 import math
 import time
