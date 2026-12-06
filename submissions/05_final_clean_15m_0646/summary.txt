@@ -1,0 +1,6 @@
+10k-ep local mean: 0.6459 +/- 0.0010 (seeds: 0.6456, 0.6463, 0.6443, 0.6459, 0.6473)
+Success rate: 99.30%
+Mean steps: 43.85
+Train check: 0.6481 (gap +0.0022)
+Budget: 15m solo M4 Pro (~11.5M env steps via python3 -u solution.py)
+Note: Run bash runner.sh python -u checker_client.py --eval-only after starting Docker Desktop to generate matching results_check.byte

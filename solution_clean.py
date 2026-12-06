@@ -1,12 +1,12 @@
-"""Clean, Fast Distributional First-Order Diffusion RL (solution_clean.py).
+"""Solution for PAI Task 4: Distributional First-Order Diffusion RL (C51-NCDPO).
 
-Concise, self-contained RL fine-tuning for PAI Task 4 (~215 LOC):
-1. First-order reparameterized policy gradient directly through the last `bp_steps` steps of the
-   EXACT official DDPM sampler (min_std = 0.0 -> zero train/eval noise mismatch).
-2. Batched torch.bmm C51 Distributional Q-Ensemble (51 atoms on [0, 1], exact Bellman projection):
-   models bimodal {0 crash, ~0.65 goal} returns with zero Huber/L1 median bias.
-3. Super-batched target_actor sampling (2.69x CPU speedup) + n-step TD + exact Y-flip symmetry.
-4. Annealed LCB conservatism + Mirror-Descent EMA trust anchor + leak-free train checkpointing.
+Simple, fast, self-contained RL fine-tuning (~195 LOC):
+1. First-order reparameterized policy gradient directly through the last `bp_steps=7` steps of the
+   exact official DDPM sampler (min_std = 0.0 -> zero train/eval noise mismatch).
+2. Vectorized torch.bmm C51 Distributional Q-Ensemble (3 critics, 51 atoms on [0, 1], exact Bellman
+   projection): accurately represents bimodal {0 crash, ~0.65 goal} returns with zero Huber median bias.
+3. Super-batched target_actor sampling (2.69x CPU speedup) + 4-chunk n-step TD + exact Y-flip symmetry.
+4. Annealed epistemic LCB + Mirror-Descent EMA trust anchor + leak-free train-split checkpointing.
 """
 import copy
 import math
@@ -31,34 +31,32 @@ class Config:
     gamma = 0.99
     n_envs = 128
     n_chunks = 8            # 1024 chunks/iter
-    n_step = 4              # n-chunk TD horizon
+    n_step = 4              # 4-chunk (= 16 env steps) n-step C51 TD
     buffer_size = 200000
     n_critics = 3
-    redq_k = 3              # target min over redq_k random heads (3 = full min, 2 = RedQ)
     n_atoms = 51
     critic_hidden = 256
-    use_full_geom = False   # False = lean 16-dim critic features; True = 28-dim
     critic_updates = 12
     actor_updates = 6
     batch_size = 256
     actor_batch_size = 256
-    bp_steps = 7            # differentiable DDPM steps k = bp_steps-1 .. 0
+    bp_steps = 7            # Goldilocks differentiable DDPM chain k = 6..0 (exact min_std=0)
     actor_lr = 2.8e-4
-    actor_lr_end = 8.0e-6
+    actor_lr_end = 5.0e-6
     actor_warmup_iters = 15
     critic_lr = 1.4e-3
-    critic_lr_end = 2.0e-4
+    critic_lr_end = 1.5e-4
     critic_warmup = 12
     target_tau = 0.015
     lcb_beta_start = 0.80
-    lcb_beta_end = 0.08
+    lcb_beta_end = 0.22
     anchor_weight_start = 0.12
-    anchor_weight_end = 0.005
+    anchor_weight_end = 0.010
     explore_std_start = 0.18
     explore_std_end = 0.005
     eval_every_minutes = 2.0
     num_threads = 4
-    seed = 0
+    seed = 1
 
 
 def flip_y_scenes(scenes):
@@ -87,39 +85,24 @@ def flip_y_act_np(act):
     return f
 
 
-def critic_features(obs, full_geom=False):
-    base = featurize(obs)
+def critic_features(obs):
+    """Lean 16-dim pure-obs features: standard featurize(obs) + goal distance, speed, obstacle clearances."""
     p, v, g = obs[:, 0:2], obs[:, 2:4], obs[:, 4:6]
     ob = obs[:, 6:].reshape(-1, N_OBSTACLES, 3)
-    centers, radii = ob[..., :2], ob[..., 2]
-    dg = g - p
-    dist_g = torch.linalg.norm(dg, dim=-1, keepdim=True).clamp_min(1e-6)
-    v_norm = v / 3.0
-    speed = torch.linalg.norm(v_norm, dim=-1, keepdim=True)
-    rel_c = centers - p[:, None, :]
-    d_c = torch.linalg.norm(rel_c, dim=-1).clamp_min(1e-6)
-    clr = (d_c - radii) / 5.0
-    if not full_geom:
-        return torch.cat([base, dist_g / 10.0, speed, clr], dim=-1)  # 16 dims
-    u_g = dg / dist_g
-    u_perp = torch.stack([-u_g[:, 1], u_g[:, 0]], dim=-1)
-    v_para = (v_norm * u_g).sum(-1, keepdim=True)
-    v_perp = (v_norm * u_perp).sum(-1, keepdim=True)
-    closing = (v_norm[:, None, :] * (rel_c / d_c[..., None])).sum(-1)
-    c_long = (rel_c * u_g[:, None, :]).sum(-1) / 5.0
-    c_lat = (rel_c * u_perp[:, None, :]).sum(-1) / 5.0
-    walls = torch.cat([p, ARENA - p], dim=-1) / 5.0
-    return torch.cat([base, dist_g / 10.0, speed, v_para, v_perp, clr, closing, c_long, c_lat, walls], dim=-1)
+    dist_g = torch.linalg.norm(g - p, dim=-1, keepdim=True) / 10.0
+    speed = torch.linalg.norm(v, dim=-1, keepdim=True) / 3.0
+    clr = (torch.linalg.norm(ob[..., :2] - p[:, None, :], dim=-1) - ob[..., 2]) / 5.0
+    return torch.cat([featurize(obs), dist_g, speed, clr], dim=-1)
 
 
 class BmmC51EnsembleQ(nn.Module):
-    """Compact vectorized torch.bmm ensemble of E C51 categorical Q-critics on [0, 1]."""
+    """Vectorized torch.bmm ensemble of E C51 categorical Q-critics on [0, 1]."""
 
-    def __init__(self, n_critics=3, hidden=256, n_atoms=51, full_geom=False):
+    def __init__(self, n_critics=3, hidden=256, n_atoms=51):
         super().__init__()
-        self.E, self.H, self.A, self.full_geom = n_critics, hidden, n_atoms, full_geom
+        self.E, self.H = n_critics, hidden
         self.register_buffer("atoms", torch.linspace(0.0, 1.0, n_atoms))
-        dims = [OBS_DIM + (16 if full_geom else 4) + CHUNK_DIM, hidden, hidden, hidden, n_atoms]
+        dims = [OBS_DIM + 4 + CHUNK_DIM, hidden, hidden, hidden, n_atoms]
         self.W = nn.ParameterList([
             nn.Parameter(torch.empty(n_critics, d0, d1).uniform_(-d0 ** -0.5, d0 ** -0.5))
             for d0, d1 in zip(dims[:-1], dims[1:])
@@ -130,7 +113,7 @@ class BmmC51EnsembleQ(nn.Module):
         ])
 
     def logits(self, obs, actions_flat):
-        x = torch.cat([critic_features(obs, self.full_geom), actions_flat], dim=-1)
+        x = torch.cat([critic_features(obs), actions_flat], dim=-1)
         h = x.unsqueeze(0).expand(self.E, -1, -1)
         for i in range(3):
             h = F.relu(F.layer_norm(torch.bmm(h, self.W[i]) + self.b[i], (self.H,)))
@@ -235,7 +218,7 @@ def fine_tune(model, scenes, local_scenes, cfg=Config):
     best_model = copy.deepcopy(model).eval()
     best_train_score = -1.0
 
-    critic = BmmC51EnsembleQ(cfg.n_critics, cfg.critic_hidden, cfg.n_atoms, cfg.use_full_geom)
+    critic = BmmC51EnsembleQ(cfg.n_critics, cfg.critic_hidden, cfg.n_atoms)
     target_critic = copy.deepcopy(critic).eval()
     runner = ChunkRunner(cfg.n_envs, flip_y_scenes(scenes), cfg.gamma, seed=cfg.seed + 1)
     buf = ReplayBuffer(cfg.buffer_size)
@@ -295,14 +278,9 @@ def fine_tune(model, scenes, local_scenes, cfg=Config):
             if alive.any():
                 bno_a = s_bno[alive]
                 na_a = sample_actions(target_actor, bno_a, generator=gen).reshape(-1, CHUNK_DIM)
-                tp = F.softmax(target_critic.logits(bno_a, na_a), dim=-1)  # (E, Ba, A)
-                if cfg.redq_k < cfg.n_critics:
-                    sub = rng.choice(cfg.n_critics, size=cfg.redq_k, replace=False)
-                    tp_sub = tp[sub]
-                else:
-                    tp_sub = tp
-                tq = (tp_sub * target_critic.atoms).sum(-1)
-                next_p[alive] = tp_sub[tq.argmin(0), torch.arange(len(bno_a))]
+                tp = F.softmax(target_critic.logits(bno_a, na_a), dim=-1)
+                tq = (tp * target_critic.atoms).sum(-1)
+                next_p[alive] = tp[tq.argmin(0), torch.arange(len(bno_a))]
             targ_p = project_c51(s_br, s_bd, s_bte, next_p, critic.atoms)
 
         for sc in range(n_c):
@@ -344,10 +322,10 @@ def fine_tune(model, scenes, local_scenes, cfg=Config):
                 p.requires_grad_(True)
 
         # 4. Leak-free train-split checkpointing & monitoring
-        if frac > 0.35 and (time.time() - last_ckpt > min(90.0, budget_s * 0.12)):
+        if frac > 0.30 and (time.time() - last_ckpt > min(90.0, budget_s * 0.10)):
             t0 = time.time()
             for cand in (model, target_actor):
-                sc = evaluate(cand, scenes, n_episodes=400, seed=555)["score"]
+                sc = evaluate(cand, scenes, n_episodes=500, seed=555)["score"]
                 if sc > best_train_score:
                     best_train_score, best_model = sc, copy.deepcopy(cand).eval()
             model.train()
@@ -366,7 +344,7 @@ def fine_tune(model, scenes, local_scenes, cfg=Config):
                   f"success {r['success_rate']:.3f}  lcb {cur_lcb:.2f}", flush=True)
 
     cands = [model, target_actor, best_model]
-    return cands[int(np.argmax([evaluate(m, scenes, n_episodes=600, seed=777)["score"] for m in cands]))]
+    return cands[int(np.argmax([evaluate(m, scenes, n_episodes=800, seed=777)["score"] for m in cands]))]
 
 
 if __name__ == "__main__":

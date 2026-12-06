@@ -1,0 +1,5 @@
+Local score (Docker): 0.642
+Failed episodes: 1.2%
+Average steps: 44.0
+10k-ep local mean: 0.6444 +/- 0.0012 (train: 0.6447)
+Budget: 25m (2-way parallel on 8 P-cores)

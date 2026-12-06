@@ -1,0 +1,4 @@
+Local score (Docker): 0.629
+Failed episodes: 1.9%
+Average steps: 45.2
+Budget: 6m (3-way parallel)
